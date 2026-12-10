@@ -397,6 +397,8 @@
   "board.problem.sensor": "{fan}: no valid reading from the reference sensor; on the BIOS until it comes back.",
   "board.problem.lhm": "LibreHardwareMonitor stopped answering: every fan is on the BIOS until it comes back.",
   "board.problem.hwmon": "The motherboard's chip stopped answering: every fan is on the BIOS until it comes back.",
+  "board.problem.giveBack": "{fan}: couldn't hand the fan back to the BIOS; FanPilot keeps trying.",
+  "board.problem.ecRejected": "{fan}: the embedded controller doesn't keep what FanPilot writes; the fan is back on the BIOS. Apply the curve again to retry.",
 
   "gpu.noNvml": "NVML not found (it comes with the NVIDIA driver): without an NVIDIA card, nothing to do; with one, install its driver.",
   "gpu.noNvidia": "no NVIDIA GPU",

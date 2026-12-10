@@ -33,6 +33,7 @@ sealed class HwmonBoard : IBoard, IFollowsGpu, IReportsDuty
         public FanCurve Curve;  // null = BIOS
         public bool OnBiosFallback;
         public double? Duty;    // what FanPilot wrote last, 0..100%; null on the BIOS
+        public bool GiveBackFailing; // the BIOS should have it and the last try failed; tried again every second
         public IHwmonFanOutput Output;
         public double CriticalTemp = double.PositiveInfinity; // the CPU's temperature that forces full speed
     }
@@ -41,6 +42,8 @@ sealed class HwmonBoard : IBoard, IFollowsGpu, IReportsDuty
     {
         // FanPilot has the fan, so Default() has something to undo.
         bool Taken { get; }
+        // Takes over what the restore file still lists for this fan.
+        void Adopt(RestoreFile leftovers);
     }
 
     // A chip's pwmN: taking it remembers (here and in the restore file) what pwmN_enable was before.
@@ -59,6 +62,8 @@ sealed class HwmonBoard : IBoard, IFollowsGpu, IReportsDuty
         }
 
         public bool Taken { get { return _original != null; } }
+
+        public void Adopt(RestoreFile leftovers) { _original = leftovers.OriginalOf(_enable); }
 
         public double Set(double percent)
         {
@@ -91,6 +96,8 @@ sealed class HwmonBoard : IBoard, IFollowsGpu, IReportsDuty
     {
         // The EC shows a value written only some seconds later; before this, a different one means nothing.
         const double SettleSeconds = 8;
+        // Checks in a row that found another value: one is the firmware after sleep, two are writes that don't land.
+        const int MismatchesAllowed = 2;
 
         readonly IEc _ec;
         readonly EcProfile _profile;
@@ -99,6 +106,7 @@ sealed class HwmonBoard : IBoard, IFollowsGpu, IReportsDuty
         int? _written;
         double _writtenAt;
         bool _taken;
+        int _mismatches;
 
         public EcFanOutput(IEc ec, EcProfile profile, RestoreFile restore, Func<double> now)
         {
@@ -110,6 +118,14 @@ sealed class HwmonBoard : IBoard, IFollowsGpu, IReportsDuty
 
         public bool Taken { get { return _taken; } }
 
+        // The writes don't hold: nothing more is written until a curve is set again.
+        public bool Rejected { get; private set; }
+
+        public void TryAgain() { Rejected = false; _mismatches = 0; }
+
+        // A killed FanPilot's release failed: it is still owed.
+        public void Adopt(RestoreFile leftovers) { _taken = leftovers.HasEc(_profile.Id); }
+
         public double Set(double percent)
         {
             if (!_taken)
@@ -118,8 +134,21 @@ sealed class HwmonBoard : IBoard, IFollowsGpu, IReportsDuty
                 _taken = true;
             }
             int value = _profile.ValueFor(percent);
-            // Written when it changes, and again if the firmware took the fan back (after sleep).
-            if (value != _written || (_now() - _writtenAt >= SettleSeconds && _ec.Read(_profile.Target) != value))
+            // Written when it changes. The EC shows it only later, so the check waits; a different value then means the
+            // firmware took the fan back (after sleep), or that the write did not land.
+            bool differs = false;
+            if (_written != null && _now() - _writtenAt >= SettleSeconds)
+            {
+                differs = _ec.Read(_profile.Target) != _written;
+                _mismatches = differs ? _mismatches + 1 : 0;
+                if (_mismatches >= MismatchesAllowed)
+                {
+                    Rejected = true;
+                    return percent;
+                }
+                if (!differs) _writtenAt = _now(); // checked: the next one in SettleSeconds
+            }
+            if (value != _written || differs)
             {
                 _ec.Write(_profile.Target, value);
                 _written = value;
@@ -132,7 +161,8 @@ sealed class HwmonBoard : IBoard, IFollowsGpu, IReportsDuty
         {
             if (!_taken) return;
             _written = null; // even if the release fails, the next Set writes again
-            _profile.HandBack(_ec);
+            _mismatches = 0;
+            if (!_profile.HandBack(_ec)) return; // at full speed, still FanPilot's
             _taken = false;
             _restore.RemoveEc(_profile.Id);
         }
@@ -193,6 +223,7 @@ sealed class HwmonBoard : IBoard, IFollowsGpu, IReportsDuty
         if (restoreLeftovers)
         {
             int handed = RestoreFans(root, _openEc);
+            _restore.Load(); // what could not be handed back stays on disk and is tried again
             if (handed > 0) Log.Warn("The previous FanPilot ended without shutting down cleanly: " + handed + " fan(s) handed back to the BIOS.");
         }
         Open();
@@ -254,6 +285,9 @@ sealed class HwmonBoard : IBoard, IFollowsGpu, IReportsDuty
                 }
             }
         }
+
+        // Left over by a restore that failed: these are still FanPilot's, with no curve, so the loop gives them back.
+        foreach (var h in headers) h.Output.Adopt(_restore);
 
         lock (_sync)
         {
@@ -411,7 +445,9 @@ sealed class HwmonBoard : IBoard, IFollowsGpu, IReportsDuty
         for (int i = 0; i < _headers.Count; i++)
         {
             var h = _headers[i];
-            if (h.Curve == null) continue;
+            if (h.Curve == null) { GiveBack(h); continue; } // a hand-back that failed is tried again
+            var ec = h.Output as EcFanOutput;
+            if (ec != null && ec.Rejected) { GiveBack(h); continue; }
             var gpuTemp = GpuTemp;
             double t = SoftwareCurveEngine.SourceTemp(h.Curve, _tempValues, gpuTemp == null ? null : gpuTemp());
             double? duty = _engine.Next(i, h.Curve, t, dt);
@@ -426,6 +462,12 @@ sealed class HwmonBoard : IBoard, IFollowsGpu, IReportsDuty
             h.OnBiosFallback = false;
             if (_temps[0].Title == "CPU" && _tempValues[0] >= h.CriticalTemp) duty = 100;
             h.Duty = h.Output.Set(Math.Max(0, Math.Min(100, duty.Value)));
+            h.GiveBackFailing = false; // the curve has it again
+            if (ec != null && ec.Rejected)
+            {
+                Log.Error("Fan " + h.Title + ": the embedded controller does not keep what is written; handed back to the BIOS.");
+                GiveBack(h);
+            }
         }
     }
 
@@ -435,12 +477,28 @@ sealed class HwmonBoard : IBoard, IFollowsGpu, IReportsDuty
         try
         {
             h.Output.Default();
+            if (h.Output.Taken) // a notebook's fan whose release was refused: left at full speed
+            {
+                h.Duty = 100;
+                GiveBackFailed(h, "left at full speed");
+                return;
+            }
             h.Duty = null;
+            if (h.GiveBackFailing) Log.Info("Fan " + h.Title + ": handed back to the BIOS.");
+            h.GiveBackFailing = false;
         }
         catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
         {
-            Log.Warn("Fan " + h.Title + ": could not hand it back to the BIOS: " + ex.Message);
+            h.Duty = null;
+            GiveBackFailed(h, ex.Message);
         }
+    }
+
+    // Logged once, not every second it is tried again.
+    static void GiveBackFailed(Header h, string detail)
+    {
+        if (!h.GiveBackFailing) Log.Warn("Fan " + h.Title + ": could not hand it back to the BIOS: " + detail);
+        h.GiveBackFailing = true;
     }
 
     // A header that was already on manual before FanPilot (another tool's, or a FanPilot killed before the restore file
@@ -456,6 +514,7 @@ sealed class HwmonBoard : IBoard, IFollowsGpu, IReportsDuty
     public static int RestoreFans(string root = "/", Func<string, IEc> openEc = null)
     {
         var file = new RestoreFile(RestorePath(root));
+        var failed = new List<RestoreFile.Entry>();
         int handed = 0;
         foreach (var e in file.Entries())
         {
@@ -467,16 +526,18 @@ sealed class HwmonBoard : IBoard, IFollowsGpu, IReportsDuty
                     // Only on the model the profile is for, whatever the file says.
                     var profile = EcProfile.For(root);
                     if (profile == null || profile.Id != e.Ec) continue;
-                    using (var ec = (openEc ?? OpenEc)(root)) profile.HandBack(ec);
+                    using (var ec = (openEc ?? OpenEc)(root))
+                        if (!profile.HandBack(ec)) throw new IOException("The release was refused; the fan is at full speed.");
                 }
                 handed++;
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
             {
+                failed.Add(e);
                 Log.Warn("Could not hand " + (e.Ec ?? e.Pwm) + " back to the BIOS: " + ex.Message);
             }
         }
-        file.Delete();
+        file.Keep(failed);
         return handed;
     }
 
@@ -486,6 +547,9 @@ sealed class HwmonBoard : IBoard, IFollowsGpu, IReportsDuty
         {
             var problems = _headers.Where(h => h.Curve != null && h.OnBiosFallback)
                 .Select(h => new Msg("board.problem.sensor", "fan", h.Title)).ToList();
+            problems.AddRange(_headers.Where(h => h.GiveBackFailing).Select(h => new Msg("board.problem.giveBack", "fan", h.Title)));
+            problems.AddRange(_headers.Where(h => h.Output is EcFanOutput && ((EcFanOutput)h.Output).Rejected)
+                .Select(h => new Msg("board.problem.ecRejected", "fan", h.Title)));
             if (_failures >= FailuresBeforeRelease) problems.Add(new Msg("board.problem.hwmon"));
             return problems;
         }
@@ -533,6 +597,7 @@ sealed class HwmonBoard : IBoard, IFollowsGpu, IReportsDuty
             if (curve.Index < 0 || curve.Index >= _headers.Count) throw new UserError("err.fanMissing");
             var h = _headers[curve.Index];
             _engine.Reset(curve.Index);
+            if (h.Output is EcFanOutput) ((EcFanOutput)h.Output).TryAgain();
             if (curve.IsBios || curve.Points.Count == 0)
             {
                 h.Curve = null;
@@ -639,6 +704,27 @@ sealed class HwmonBoard : IBoard, IFollowsGpu, IReportsDuty
                 list.Add(new Entry { Enable = Json.GetString(e, "enable", ""), Pwm = Json.GetString(e, "pwm", ""), Original = original });
             }
             return list;
+        }
+
+        public void Load()
+        {
+            foreach (var e in Entries()) _entries[e.Ec != null ? "ec/" + e.Ec : e.Enable] = e;
+        }
+
+        public long? OriginalOf(string enable)
+        {
+            Entry e;
+            return _entries.TryGetValue(enable, out e) ? e.Original : (long?)null;
+        }
+
+        public bool HasEc(string profile) { return _entries.ContainsKey("ec/" + profile); }
+
+        // Only these stay on disk (none: no file).
+        public void Keep(List<Entry> entries)
+        {
+            _entries.Clear();
+            foreach (var e in entries) _entries[e.Ec != null ? "ec/" + e.Ec : e.Enable] = e;
+            Save();
         }
 
         public void Delete()

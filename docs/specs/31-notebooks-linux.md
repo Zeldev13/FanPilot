@@ -40,13 +40,13 @@ de perfil.
 ## Solução
 
 1. **Saída de fan comum.** `IFanOutput` sai de `LhmBoard.cs` para um arquivo compilado nos dois alvos, e o
-   `HwmonBoard` passa a usá-la: `HwmonFanOutput` (o `pwmN` de hoje) e `EcFanOutput`. As curvas continuam no
+   `HwmonBoard` passa a usá-la: `PwmOutput` (o `pwmN` de hoje, aninhada em `HwmonBoard`) e `EcFanOutput`. As curvas continuam no
    `SoftwareCurveEngine`.
 2. **Acesso ao EC** (`HwmonEc.cs`, atrás de uma interface `IEc` para os testes): protocolo ACPI pelas portas
    `0x62`/`0x66` em `/dev/port`, com espera dos flags, timeout e repetição. O driver ACPI do kernel usa as mesmas
    portas, então uma leitura pode falhar por disputa. Não dá para contar com o `ec_sys`: o Fedora compila sem ele.
    Com Secure Boot (kernel lockdown) o `/dev/port` é bloqueado: o painel avisa e nada é escrito.
-3. **Perfis** (`HwmonEcProfiles.cs`): nome DMI exato do produto, registradores, mínimo, máximo e valor de devolução.
+3. **Perfis** (`EcProfile.All`, em `src/HwmonEc.cs`): nome DMI exato do produto, registradores, mínimo, máximo e valor de devolução.
    840 G3: `0x2F`/`0x2E`, 164, 40 e 255. Sem correspondência exata, o EC não é tocado. A porcentagem é linear em
    1/valor (o registrador parece um período, hipótese não medida); isso nunca resfria menos que a escala linear.
 4. O fan aparece como "Notebook fan", chave `ec/<perfil>`, como no Uniwill.
@@ -58,9 +58,11 @@ de perfil.
 - Temperatura de CPU no limite crítico do perfil (85 °C no 840 G3): 100% na hora.
 - Sensor sem leitura, falhas repetidas, saída e Ctrl+C devolvem ao firmware, como nos headers de hoje.
 - `kill -9`: o arquivo de restauração em `/run/fanpilot/` guarda também o perfil do fan do EC, e o `--restore-fans`
-  o devolve (só no modelo do perfil). Se a devolução falhar, tenta deixar o fan na máxima.
+  o devolve (só no modelo do perfil). Se a devolução falhar, tenta deixar o fan na máxima, mantém a entrada
+  no arquivo e tenta de novo a cada segundo.
 - O `0x2F` é escrito quando o valor muda; 8 s depois da última escrita, também se a leitura divergir (volta da
-  suspensão), porque a leitura atrasa em relação à escrita.
+  suspensão), porque a leitura atrasa em relação à escrita. Duas conferências
+  divergentes seguidas: devolve ao firmware, para de escrever e avisa no painel.
 - nbfc-linux rodando junto: aviso no painel e o FanPilot não assume o fan.
 
 ## Etapas

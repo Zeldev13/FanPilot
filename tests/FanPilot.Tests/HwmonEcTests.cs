@@ -12,6 +12,7 @@ sealed class FakeEc : IEc
     public int Target = Firmware;
     public readonly List<int> Writes = new List<int>();
     public Func<int, bool> Refuses = value => false;
+    public bool Ignores; // takes writes and keeps its own value
 
     public int Read(int register) { return register == 0x2F || register == 0x2E ? Target : 0; }
 
@@ -20,7 +21,7 @@ sealed class FakeEc : IEc
         Assert.Equal(0x2F, register);
         if (Refuses(value)) throw new IOException("refused");
         Writes.Add(value);
-        Target = value == 255 ? Firmware : value;
+        if (!Ignores) Target = value == 255 ? Firmware : value;
     }
 
     public void Dispose() { }
@@ -34,6 +35,8 @@ sealed class FakePorts : IPorts
     public int Busy; // this many status reads report the input buffer full
     readonly List<byte> _data = new List<byte>();
     byte? _output;
+
+    public void Leave(byte value) { _output = value; }
 
     public byte In(int port)
     {
@@ -243,6 +246,63 @@ public sealed class HwmonEcTests : IDisposable
         var b = Open();
         Assert.Equal(0, b.CountFans());
         Assert.Equal("board.ec.nbfc", b.Notice.Key);
+    }
+
+    [Fact]
+    public void ARefusedReleaseIsTriedAgainEverySecond()
+    {
+        Notebook();
+        var b = Open();
+        b.SetCurve(Curve());
+        _ec.Refuses = value => value == 255;
+        b.SetCurve(new FanCurve { Index = 0, Mode = FanCurve.BiosMode });
+        Assert.Equal(40, _ec.Target);
+        Assert.Equal(100, b.Duties()[0]);
+        Assert.Contains(b.ControlProblems(), p => p.Key == "board.problem.giveBack");
+        _ec.Refuses = value => false;
+        b.Tick();
+        Assert.Equal(FakeEc.Firmware, _ec.Target);
+        Assert.Null(b.Duties()[0]);
+        Assert.Empty(b.ControlProblems());
+        Assert.False(File.Exists(RestorePath));
+    }
+
+    [Fact]
+    public void AFailedRestoreStaysOnDiskAndTheNextStartFinishesIt()
+    {
+        Notebook();
+        Open().SetCurve(Curve());
+        _ec.Refuses = value => true;
+        Assert.Equal(0, HwmonBoard.RestoreFans(_sys.Root, root => _ec));
+        Assert.True(File.Exists(RestorePath));
+        var b = Open(); // still refused: the file stays and the board keeps trying
+        Assert.True(File.Exists(RestorePath));
+        _ec.Refuses = value => false;
+        b.Tick();
+        Assert.Equal(255, _ec.Writes.Last());
+        Assert.False(File.Exists(RestorePath));
+    }
+
+    [Fact]
+    public void WritesThatDoNotHoldStopAfterTwoChecks()
+    {
+        Notebook();
+        var b = Open();
+        _ec.Ignores = true;
+        b.SetCurve(Curve());
+        for (int i = 1; i <= 4; i++) { _now = i * 10; b.Tick(); }
+        Assert.Equal(3, _ec.Writes.Count); // the curve's, once again, and the release
+        Assert.Equal(255, _ec.Writes.Last());
+        Assert.Contains(b.ControlProblems(), p => p.Key == "board.problem.ecRejected");
+    }
+
+    [Fact]
+    public void AReadDropsAByteNobodyCollected()
+    {
+        var ports = new FakePorts();
+        ports.Registers[0x2F] = 69;
+        ports.Leave(123);
+        Assert.Equal(69, new PortEc(ports, 0).Read(0x2F));
     }
 
     [Fact]

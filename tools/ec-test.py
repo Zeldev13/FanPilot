@@ -78,8 +78,11 @@ def testar(ec, registro):
         if devolvido:
             print("\nO firmware retomou o controle do fan.")
         else:
-            ec.escrever(0x2F, MAXIMA)
-            print("\nDevolução não confirmada: fan deixado na MÁXIMA. Reinicie para devolvê-lo ao firmware.")
+            try:
+                ec.escrever(0x2F, MAXIMA)
+                print("\nDevolução não confirmada: fan deixado na MÁXIMA. Reinicie para devolvê-lo ao firmware.")
+            except OSError as erro:
+                print(f"\nNÃO foi possível escrever no EC ({erro}): o estado do fan é DESCONHECIDO. Reinicie agora.")
 
 
 def main():

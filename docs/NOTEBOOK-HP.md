@@ -30,6 +30,14 @@ Pelo protocolo ACPI do controlador (portas `0x62`/`0x66`, em `/dev/port`):
 O FanPilot trata a porcentagem como linear em 1/valor, supondo que o registrador seja um período. Isso não foi medido
 com tacômetro; a escala nunca resfria menos do que uma linear no próprio registrador.
 
+## Risco conhecido: disputa com o kernel
+
+O driver ACPI do kernel usa as mesmas portas `0x62`/`0x66` (bateria, temperatura, teclas), e o lock dele não é acessível
+de fora. Se uma transação dele se intercalar com uma do FanPilot, ela pode falhar, ou um byte de uma pode parar na outra:
+um valor no registrador errado, com o efeito descrito no fim desta página. O FanPilot só escreve quando a velocidade
+muda e confere depois, o que reduz a exposição, mas não a elimina. Usar o `ec_sys` do kernel, que serializa os acessos,
+fica para depois; o Fedora não o compila.
+
 ## Outro modelo
 
 Um modelo novo é uma entrada em `EcProfile.All` (`src/HwmonEc.cs`), só depois de medida nele:

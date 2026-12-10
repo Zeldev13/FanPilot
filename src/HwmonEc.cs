@@ -1,7 +1,11 @@
 // Notebook fans on Linux (item 31): where no hwmon driver offers pwmN, the fan belongs to the embedded controller, and
 // FanPilot talks to it with the ACPI protocol on ports 0x62/0x66, through /dev/port. Only on a model with a profile
-// measured on the hardware; on any other machine the EC is never touched. The kernel's ACPI driver uses the same ports,
-// so a transaction can fail and is tried again. Secure Boot's lockdown closes /dev/port: then there is no fan.
+// measured on the hardware; on any other machine the EC is never touched. Secure Boot's lockdown closes /dev/port: then
+// there is no fan.
+// Known risk: the kernel's ACPI driver uses the same ports (battery, temperature, keys), and its lock is inside the
+// kernel, out of reach from here. A transaction of the two interleaved can fail (tried again), or put a byte of one
+// into the other: a value in the wrong register. Writing only when the speed changes keeps the exposure small; it
+// does not remove it.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -65,6 +69,7 @@ sealed class PortEc : IEc
     {
         return Retry("read", register, () =>
         {
+            DropStaleByte();
             Send(Command, ReadCommand);
             Send(Data, (byte)register);
             Wait(OutputFull, true);
@@ -95,6 +100,14 @@ sealed class PortEc : IEc
                 System.Threading.Thread.Sleep(10);
             }
         }
+    }
+
+    // A byte nobody collected would be taken for this read's answer. The kernel takes its own within microseconds, so
+    // only one still there after the whole timeout is thrown away.
+    void DropStaleByte()
+    {
+        try { Wait(OutputFull, false); }
+        catch (TimeoutException) { _ports.In(Data); }
     }
 
     void Send(int port, byte value)
@@ -147,15 +160,15 @@ sealed class EcProfile
         return All.FirstOrDefault(p => p.Product == product);
     }
 
-    // Hands the fan back; when the EC refuses, full speed is the safe way to leave it. Throws either way if it refused.
-    public void HandBack(IEc ec)
+    // Hands the fan back (true). When the EC refuses, full speed is the safe way to leave it (false: the release is
+    // still owed). Throws when it refuses that too: the speed is then unknown.
+    public bool HandBack(IEc ec)
     {
-        try { ec.Write(Target, Release); }
+        try { ec.Write(Target, Release); return true; }
         catch (IOException)
         {
-            try { ec.Write(Target, Fastest); }
-            catch (IOException) { }
-            throw;
+            ec.Write(Target, Fastest);
+            return false;
         }
     }
 
